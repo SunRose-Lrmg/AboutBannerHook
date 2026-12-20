@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AboutBannerHook</string>
+    <string name="xposed_description">自定义 OriginOS 4「关于手机」顶部卡片，支持本地图片与 MP4 动态视频即时替换</string>
+</resources>
