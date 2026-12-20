@@ -9,10 +9,13 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
+import android.graphics.SurfaceTexture;
 import android.media.ExifInterface;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.provider.MediaStore;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
@@ -44,8 +47,8 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "AboutBannerHook";
     private static final String SETTINGS_PKG = "com.android.settings";
-    private static final String TARGET_ACTIVITY = "com.vivo.settings.deviceinfo.OriginDeviceSettingsActivity";
     private static final String CUSTOM_IMAGE_TAG = "about_banner_custom_image_view";
+    private static final String CUSTOM_VIDEO_TAG = "about_banner_custom_texture_view";
     private static final String LOG_FILE = "about_banner.log";
 
     private static final String[] IMAGE_NAMES = new String[]{
@@ -64,8 +67,8 @@ public class MainHook implements IXposedHookLoadPackage {
     };
 
     private static final AtomicBoolean HOOKED = new AtomicBoolean(false);
-    private static final ThreadLocal<Boolean> INTERNAL_VIDEO_CALL = new ThreadLocal<>();
-    private static final WeakHashMap<Activity, String> APPLIED_KEY = new WeakHashMap<>();
+    private static final WeakHashMap<Activity, String> APPLIED_IMAGE_KEY = new WeakHashMap<>();
+    private static final WeakHashMap<Activity, TexturePlayerController> VIDEO_PLAYERS = new WeakHashMap<>();
 
     private static final class BannerSource {
         final boolean isVideo;
@@ -81,6 +84,247 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static final class TexturePlayerController implements TextureView.SurfaceTextureListener {
+        private final Context appCtx;
+        private final TextureView textureView;
+        private BannerSource source;
+        private MediaPlayer mediaPlayer;
+        private Surface surface;
+        private boolean prepared = false;
+        private boolean pausedByActivity = false;
+        private boolean released = false;
+        private int videoWidth = 0;
+        private int videoHeight = 0;
+
+        TexturePlayerController(Context ctx, TextureView tv, BannerSource src) {
+            this.appCtx = ctx.getApplicationContext();
+            this.textureView = tv;
+            this.source = src;
+            this.textureView.setSurfaceTextureListener(this);
+        }
+
+        String getCacheKey() {
+            return source != null ? source.cacheKey : "";
+        }
+
+        void startIfReady() {
+            pausedByActivity = false;
+            if (released) {
+                return;
+            }
+            if (mediaPlayer != null) {
+                if (prepared) {
+                    try {
+                        if (!mediaPlayer.isPlaying()) {
+                            mediaPlayer.start();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return;
+            }
+            if (textureView.isAvailable()) {
+                SurfaceTexture st = textureView.getSurfaceTexture();
+                if (st != null) {
+                    startWithSurfaceTexture(st);
+                }
+            }
+        }
+
+        void pausePlayback() {
+            pausedByActivity = true;
+            if (mediaPlayer != null && prepared) {
+                try {
+                    if (mediaPlayer.isPlaying()) {
+                        mediaPlayer.pause();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        void updateSource(BannerSource newSrc) {
+            releasePlayerOnly();
+            this.source = newSrc;
+            this.released = false;
+            startIfReady();
+        }
+
+        void releaseAll() {
+            released = true;
+            releasePlayerOnly();
+        }
+
+        private void releasePlayerOnly() {
+            prepared = false;
+            videoWidth = 0;
+            videoHeight = 0;
+            if (mediaPlayer != null) {
+                try {
+                    mediaPlayer.stop();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    mediaPlayer.release();
+                } catch (Throwable ignored) {
+                }
+                mediaPlayer = null;
+            }
+            if (surface != null) {
+                try {
+                    surface.release();
+                } catch (Throwable ignored) {
+                }
+                surface = null;
+            }
+        }
+
+        private void startWithSurfaceTexture(SurfaceTexture st) {
+            if (released || source == null) {
+                return;
+            }
+            releasePlayerOnly();
+            try {
+                final MediaPlayer mp = new MediaPlayer();
+                surface = new Surface(st);
+                mp.setSurface(surface);
+                mp.setLooping(true);
+                mp.setVolume(0f, 0f);
+
+                mp.setOnVideoSizeChangedListener(new MediaPlayer.OnVideoSizeChangedListener() {
+                    @Override
+                    public void onVideoSizeChanged(MediaPlayer player, int width, int height) {
+                        if (width > 0 && height > 0) {
+                            videoWidth = width;
+                            videoHeight = height;
+                            applyCenterCropTransform();
+                        }
+                    }
+                });
+
+                mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                    @Override
+                    public void onPrepared(MediaPlayer player) {
+                        if (released || player != mediaPlayer) {
+                            return;
+                        }
+                        prepared = true;
+                        videoWidth = player.getVideoWidth();
+                        videoHeight = player.getVideoHeight();
+                        applyCenterCropTransform();
+                        try {
+                            player.setLooping(true);
+                            player.setVolume(0f, 0f);
+                            if (!pausedByActivity) {
+                                player.start();
+                            }
+                            logLine(appCtx, "TextureView MediaPlayer prepared & started: "
+                                    + videoWidth + "x" + videoHeight
+                                    + " in view " + textureView.getWidth() + "x" + textureView.getHeight());
+                        } catch (Throwable t) {
+                            logLine(appCtx, "MediaPlayer start failed: " + t);
+                        }
+                    }
+                });
+
+                mp.setOnInfoListener(new MediaPlayer.OnInfoListener() {
+                    @Override
+                    public boolean onInfo(MediaPlayer player, int what, int extra) {
+                        if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                            logLine(appCtx, "TextureView first video frame rendered!");
+                        }
+                        return false;
+                    }
+                });
+
+                mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                    @Override
+                    public void onCompletion(MediaPlayer player) {
+                        if (!released && !pausedByActivity) {
+                            try {
+                                player.seekTo(0);
+                                player.start();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                });
+
+                mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                    @Override
+                    public boolean onError(MediaPlayer player, int what, int extra) {
+                        logLine(appCtx, "TextureView MediaPlayer error: what=" + what + ", extra=" + extra);
+                        return true;
+                    }
+                });
+
+                if (source.directFile != null) {
+                    FileInputStream fis = new FileInputStream(source.directFile);
+                    try {
+                        mp.setDataSource(fis.getFD());
+                    } finally {
+                        try {
+                            fis.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                } else if (source.mediaUri != null) {
+                    mp.setDataSource(appCtx, source.mediaUri);
+                } else {
+                    mp.release();
+                    return;
+                }
+
+                mediaPlayer = mp;
+                mp.prepareAsync();
+                logLine(appCtx, "TextureView prepareAsync: " + source.cacheKey);
+            } catch (Throwable t) {
+                logLine(appCtx, "TextureView init MediaPlayer failed: " + t);
+                releasePlayerOnly();
+            }
+        }
+
+        private void applyCenterCropTransform() {
+            int viewW = textureView.getWidth();
+            int viewH = textureView.getHeight();
+            if (viewW <= 0 || viewH <= 0 || videoWidth <= 0 || videoHeight <= 0) {
+                return;
+            }
+            float viewRatio = (float) viewW / (float) viewH;
+            float videoRatio = (float) videoWidth / (float) videoHeight;
+            float scaleX = 1.0f;
+            float scaleY = 1.0f;
+            if (videoRatio > viewRatio) {
+                scaleX = videoRatio / viewRatio;
+            } else {
+                scaleY = viewRatio / videoRatio;
+            }
+            Matrix matrix = new Matrix();
+            matrix.setScale(scaleX, scaleY, viewW / 2.0f, viewH / 2.0f);
+            textureView.setTransform(matrix);
+        }
+
+        @Override
+        public void onSurfaceTextureAvailable(SurfaceTexture st, int width, int height) {
+            startWithSurfaceTexture(st);
+        }
+
+        @Override
+        public void onSurfaceTextureSizeChanged(SurfaceTexture st, int width, int height) {
+            applyCenterCropTransform();
+        }
+
+        @Override
+        public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+            releasePlayerOnly();
+            return true;
+        }
+
+        @Override
+        public void onSurfaceTextureUpdated(SurfaceTexture st) {
+        }
+    }
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (lpparam == null || !SETTINGS_PKG.equals(lpparam.packageName)) {
@@ -90,14 +334,13 @@ public class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
-        hookActivityLifecycle(lpparam.classLoader);
-        hookVideoView();
+        hookInstrumentationLifecycle();
+        hookStockVideoViewGuard();
 
-        XposedBridge.log(TAG + ": v1.1.0 active in " + lpparam.processName);
+        XposedBridge.log(TAG + ": v1.2.0 active (TextureView+MediaPlayer) in " + lpparam.processName);
     }
 
-    private void hookActivityLifecycle(ClassLoader classLoader) {
-        // 1. Instrumentation.callActivityOnResume：所有 Activity 恢复的必经系统入口，不受子类覆写/内联影响
+    private void hookInstrumentationLifecycle() {
         try {
             XposedHelpers.findAndHookMethod(
                     Instrumentation.class,
@@ -107,48 +350,64 @@ public class MainHook implements IXposedHookLoadPackage {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             if (param.args != null && param.args.length > 0 && param.args[0] instanceof Activity) {
-                                handleActivityResumed((Activity) param.args[0], "Instrumentation");
+                                scheduleApply((Activity) param.args[0]);
                             }
                         }
                     }
             );
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": hook Instrumentation.callActivityOnResume failed: " + t);
+            XposedBridge.log(TAG + ": hook callActivityOnResume failed: " + t);
         }
 
-        // 2. 直接 Hook 目标 Activity 类（若存在）作为双保险
         try {
-            Class<?> targetCls = XposedHelpers.findClassIfExists(TARGET_ACTIVITY, classLoader);
-            if (targetCls != null) {
-                XposedBridge.hookAllMethods(targetCls, "onResume", new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        if (param.thisObject instanceof Activity) {
-                            handleActivityResumed((Activity) param.thisObject, "TargetActivity");
+            XposedHelpers.findAndHookMethod(
+                    Instrumentation.class,
+                    "callActivityOnPause",
+                    Activity.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args != null && param.args.length > 0 && param.args[0] instanceof Activity) {
+                                TexturePlayerController ctrl = VIDEO_PLAYERS.get((Activity) param.args[0]);
+                                if (ctrl != null) {
+                                    ctrl.pausePlayback();
+                                }
+                            }
                         }
                     }
-                });
-            }
+            );
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": hook OriginDeviceSettingsActivity.onResume failed: " + t);
+            XposedBridge.log(TAG + ": hook callActivityOnPause failed: " + t);
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(
+                    Instrumentation.class,
+                    "callActivityOnDestroy",
+                    Activity.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args != null && param.args.length > 0 && param.args[0] instanceof Activity) {
+                                Activity act = (Activity) param.args[0];
+                                TexturePlayerController ctrl = VIDEO_PLAYERS.remove(act);
+                                if (ctrl != null) {
+                                    ctrl.releaseAll();
+                                }
+                                APPLIED_IMAGE_KEY.remove(act);
+                            }
+                        }
+                    }
+            );
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook callActivityOnDestroy failed: " + t);
         }
     }
 
-    private static void handleActivityResumed(Activity act, String source) {
-        if (act == null || !TARGET_ACTIVITY.equals(act.getClass().getName())) {
-            return;
-        }
-        logLine(act, "entered OriginDeviceSettingsActivity via " + source);
-        scheduleApply(act);
-    }
-
-    private void hookVideoView() {
-        XC_MethodHook blockExternalWhenCustomHook = new XC_MethodHook() {
+    private void hookStockVideoViewGuard() {
+        XC_MethodHook suppressStockVideo = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (Boolean.TRUE.equals(INTERNAL_VIDEO_CALL.get())) {
-                    return;
-                }
                 if (!(param.thisObject instanceof VideoView)) {
                     return;
                 }
@@ -157,27 +416,17 @@ public class MainHook implements IXposedHookLoadPackage {
                     return;
                 }
                 BannerSource src = findBanner(vv.getContext());
-                if (src == null) {
-                    return;
-                }
-                if (!src.isVideo) {
+                if (src != null) {
                     vv.setVisibility(View.GONE);
+                    param.setResult(null);
                 }
-                // 存在自定义图片或视频时，拦截系统原版对 VideoView 源和监听器的覆写
-                param.setResult(null);
             }
         };
 
-        String[] methodsToGuard = new String[]{
-                "setVideoURI",
-                "setVideoPath",
-                "setOnPreparedListener",
-                "setOnCompletionListener",
-                "start"
-        };
-        for (String m : methodsToGuard) {
+        String[] guarded = new String[]{"setVideoURI", "setVideoPath", "start"};
+        for (String m : guarded) {
             try {
-                XposedBridge.hookAllMethods(VideoView.class, m, blockExternalWhenCustomHook);
+                XposedBridge.hookAllMethods(VideoView.class, m, suppressStockVideo);
             } catch (Throwable t) {
                 XposedBridge.log(TAG + ": hook VideoView." + m + " failed: " + t);
             }
@@ -197,79 +446,66 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private static void scheduleApply(final Activity act) {
+        if (act == null || act.isFinishing() || act.isDestroyed()) {
+            return;
+        }
         View decor = act.getWindow() != null ? act.getWindow().getDecorView() : null;
         if (decor == null) {
-            applyBanner(act);
             return;
         }
         decor.post(new Runnable() {
             @Override
             public void run() {
                 if (!act.isFinishing() && !act.isDestroyed()) {
-                    applyBanner(act);
+                    applyBannerIfPresent(act);
                 }
             }
         });
-        decor.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (!act.isFinishing() && !act.isDestroyed()) {
-                    applyBanner(act);
-                }
-            }
-        }, 300L);
     }
 
-    private static void applyBanner(Activity act) {
+    private static void applyBannerIfPresent(Activity act) {
         try {
             int cardId = act.getResources().getIdentifier("vv_origin_ocean_card_view", "id", SETTINGS_PKG);
+            if (cardId == 0) {
+                return;
+            }
+            View cardViewRaw = act.findViewById(cardId);
+            if (!(cardViewRaw instanceof ViewGroup)) {
+                return;
+            }
+            ViewGroup cardView = (ViewGroup) cardViewRaw;
             int videoId = act.getResources().getIdentifier("vv_origin_ocean", "id", SETTINGS_PKG);
             int fallbackImgId = act.getResources().getIdentifier("iv_origin_ocean", "id", SETTINGS_PKG);
             int logoId = act.getResources().getIdentifier("iv_origin_logo", "id", SETTINGS_PKG);
 
-            View cardViewRaw = cardId != 0 ? act.findViewById(cardId) : null;
-            if (!(cardViewRaw instanceof ViewGroup)) {
-                logLine(act, "vv_origin_ocean_card_view not found yet");
-                return;
-            }
-            ViewGroup cardView = (ViewGroup) cardViewRaw;
             View videoRaw = videoId != 0 ? act.findViewById(videoId) : null;
-            VideoView videoView = (videoRaw instanceof VideoView) ? (VideoView) videoRaw : null;
+            VideoView stockVideoView = (videoRaw instanceof VideoView) ? (VideoView) videoRaw : null;
             View fallbackImg = fallbackImgId != 0 ? act.findViewById(fallbackImgId) : null;
             View logoImg = logoId != 0 ? act.findViewById(logoId) : null;
 
             BannerSource src = findBanner(act);
             if (src == null) {
-                logLine(act, "no readable custom banner found (put file in /data/user/0/com.android.settings/files/ or /sdcard/Pictures/)");
+                logLine(act, "matched " + act.getClass().getSimpleName() + ", but no custom banner found");
                 return;
             }
 
             if (!src.isVideo) {
-                applyImageBanner(act, cardView, videoView, fallbackImg, logoImg, src);
+                applyImageBanner(act, cardView, stockVideoView, fallbackImg, logoImg, src);
             } else {
-                applyVideoBanner(act, cardView, videoView, fallbackImg, logoImg, src);
+                applyTextureVideoBanner(act, cardView, stockVideoView, fallbackImg, logoImg, src);
             }
         } catch (Throwable t) {
-            logLine(act, "applyBanner error: " + t);
+            logLine(act, "applyBannerIfPresent error: " + t);
         }
     }
 
-    private static void applyImageBanner(
-            Activity act,
-            ViewGroup cardView,
-            VideoView videoView,
-            View fallbackImg,
-            View logoImg,
-            BannerSource src
-    ) {
-        int targetHeight = resolveTargetHeight(act, cardView, videoView);
-
-        if (videoView != null) {
+    private static void hideStockViews(ViewGroup cardView, VideoView stockVideoView, View fallbackImg, View logoImg, String keepTag) {
+        if (stockVideoView != null) {
             try {
-                videoView.stopPlayback();
+                stockVideoView.stopPlayback();
             } catch (Throwable ignored) {
             }
-            videoView.setVisibility(View.GONE);
+            stockVideoView.setVisibility(View.GONE);
         }
         if (fallbackImg != null) {
             fallbackImg.setVisibility(View.GONE);
@@ -277,13 +513,37 @@ public class MainHook implements IXposedHookLoadPackage {
         if (logoImg != null) {
             logoImg.setVisibility(View.GONE);
         }
+        for (int i = 0; i < cardView.getChildCount(); i++) {
+            View child = cardView.getChildAt(i);
+            if (child != null && !keepTag.equals(child.getTag())) {
+                child.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private static void applyImageBanner(
+            Activity act,
+            ViewGroup cardView,
+            VideoView stockVideoView,
+            View fallbackImg,
+            View logoImg,
+            BannerSource src
+    ) {
+        TexturePlayerController oldCtrl = VIDEO_PLAYERS.remove(act);
+        if (oldCtrl != null) {
+            oldCtrl.releaseAll();
+        }
+
+        int targetHeight = resolveTargetHeight(act, cardView, stockVideoView);
+        hideStockViews(cardView, stockVideoView, fallbackImg, logoImg, CUSTOM_IMAGE_TAG);
         cardView.setVisibility(View.VISIBLE);
         cardView.setClipToOutline(true);
 
         ImageView customIv = cardView.findViewWithTag(CUSTOM_IMAGE_TAG);
-        String prevKey = APPLIED_KEY.get(act);
+        String prevKey = APPLIED_IMAGE_KEY.get(act);
         if (customIv != null && src.cacheKey.equals(prevKey)) {
             customIv.setVisibility(View.VISIBLE);
+            customIv.bringToFront();
             return;
         }
 
@@ -300,12 +560,12 @@ public class MainHook implements IXposedHookLoadPackage {
             customIv.setAdjustViewBounds(false);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    targetHeight > 0 ? targetHeight : ViewGroup.LayoutParams.MATCH_PARENT
+                    targetHeight
             );
             cardView.addView(customIv, lp);
         } else {
             ViewGroup.LayoutParams lp = customIv.getLayoutParams();
-            if (lp != null && targetHeight > 0 && lp.height != targetHeight) {
+            if (lp != null && lp.height != targetHeight) {
                 lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
                 lp.height = targetHeight;
                 customIv.setLayoutParams(lp);
@@ -314,109 +574,79 @@ public class MainHook implements IXposedHookLoadPackage {
 
         customIv.setImageBitmap(bmp);
         customIv.setVisibility(View.VISIBLE);
-        APPLIED_KEY.put(act, src.cacheKey);
-        logLine(act, "applied custom image: " + src.cacheKey + " (" + bmp.getWidth() + "x" + bmp.getHeight() + ")");
+        customIv.bringToFront();
+        APPLIED_IMAGE_KEY.put(act, src.cacheKey);
+        logLine(act, "applied custom image in " + act.getClass().getSimpleName()
+                + ": " + src.cacheKey + " (" + bmp.getWidth() + "x" + bmp.getHeight() + ")");
     }
 
-    private static void applyVideoBanner(
-            final Activity act,
+    private static void applyTextureVideoBanner(
+            Activity act,
             ViewGroup cardView,
-            final VideoView videoView,
+            VideoView stockVideoView,
             View fallbackImg,
             View logoImg,
             BannerSource src
     ) {
-        ImageView customIv = cardView.findViewWithTag(CUSTOM_IMAGE_TAG);
-        if (customIv != null) {
-            customIv.setVisibility(View.GONE);
-        }
-        if (fallbackImg != null) {
-            fallbackImg.setVisibility(View.GONE);
-        }
-        if (logoImg != null) {
-            logoImg.setVisibility(View.GONE);
-        }
-        if (videoView == null) {
-            logLine(act, "vv_origin_ocean VideoView is null");
-            return;
-        }
-
-        String prevKey = APPLIED_KEY.get(act);
-        if (src.cacheKey.equals(prevKey) && videoView.isPlaying()) {
-            return;
-        }
+        APPLIED_IMAGE_KEY.remove(act);
+        int targetHeight = resolveTargetHeight(act, cardView, stockVideoView);
+        hideStockViews(cardView, stockVideoView, fallbackImg, logoImg, CUSTOM_VIDEO_TAG);
 
         cardView.setVisibility(View.VISIBLE);
         cardView.setClipToOutline(true);
-        videoView.setVisibility(View.VISIBLE);
 
-        INTERNAL_VIDEO_CALL.set(Boolean.TRUE);
-        try {
-            videoView.stopPlayback();
-            videoView.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                @Override
-                public void onPrepared(MediaPlayer mp) {
-                    try {
-                        mp.setLooping(true);
-                        mp.setVolume(0f, 0f);
-                        mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING);
-                    } catch (Throwable ignored) {
-                    }
-                    try {
-                        mp.start();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            });
-            videoView.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                @Override
-                public void onCompletion(MediaPlayer mp) {
-                    try {
-                        mp.seekTo(0);
-                        mp.start();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            });
-            videoView.setOnErrorListener(new MediaPlayer.OnErrorListener() {
-                @Override
-                public boolean onError(MediaPlayer mp, int what, int extra) {
-                    logLine(act, "VideoView playback error: what=" + what + ", extra=" + extra);
-                    return true;
-                }
-            });
+        TextureView customTv = cardView.findViewWithTag(CUSTOM_VIDEO_TAG);
+        TexturePlayerController ctrl = VIDEO_PLAYERS.get(act);
 
-            if (src.directFile != null) {
-                videoView.setVideoPath(src.directFile.getAbsolutePath());
-            } else if (src.mediaUri != null) {
-                videoView.setVideoURI(src.mediaUri);
-            } else {
-                return;
+        if (customTv == null) {
+            customTv = new TextureView(act);
+            customTv.setTag(CUSTOM_VIDEO_TAG);
+            customTv.setOpaque(true);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    targetHeight
+            );
+            cardView.addView(customTv, lp);
+            ctrl = new TexturePlayerController(act, customTv, src);
+            VIDEO_PLAYERS.put(act, ctrl);
+            logLine(act, "mounted TextureView (" + targetHeight + "px) in "
+                    + act.getClass().getSimpleName() + " for " + src.cacheKey);
+        } else {
+            ViewGroup.LayoutParams lp = customTv.getLayoutParams();
+            if (lp != null && lp.height != targetHeight) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                lp.height = targetHeight;
+                customTv.setLayoutParams(lp);
             }
-            videoView.start();
-            APPLIED_KEY.put(act, src.cacheKey);
-            logLine(act, "applied custom video (loop+mute): " + src.cacheKey);
-        } finally {
-            INTERNAL_VIDEO_CALL.set(Boolean.FALSE);
+            if (ctrl == null) {
+                ctrl = new TexturePlayerController(act, customTv, src);
+                VIDEO_PLAYERS.put(act, ctrl);
+            } else if (!src.cacheKey.equals(ctrl.getCacheKey())) {
+                ctrl.updateSource(src);
+            }
         }
+
+        customTv.setVisibility(View.VISIBLE);
+        customTv.bringToFront();
+        ctrl.startIfReady();
     }
 
-    private static int resolveTargetHeight(Activity act, ViewGroup cardView, VideoView videoView) {
-        ViewGroup.LayoutParams cardLp = cardView.getLayoutParams();
-        if (cardLp != null && cardLp.height > 0) {
-            return ViewGroup.LayoutParams.MATCH_PARENT;
+    private static int resolveTargetHeight(Activity act, ViewGroup cardView, VideoView stockVideoView) {
+        if (cardView.getHeight() > 0) {
+            return cardView.getHeight();
         }
-        if (videoView != null) {
-            ViewGroup.LayoutParams vLp = videoView.getLayoutParams();
+        if (stockVideoView != null) {
+            if (stockVideoView.getHeight() > 0) {
+                return stockVideoView.getHeight();
+            }
+            ViewGroup.LayoutParams vLp = stockVideoView.getLayoutParams();
             if (vLp != null && vLp.height > 0) {
                 return vLp.height;
             }
-            if (videoView.getHeight() > 0) {
-                return videoView.getHeight();
-            }
         }
-        if (cardView.getHeight() > 0) {
-            return cardView.getHeight();
+        ViewGroup.LayoutParams cardLp = cardView.getLayoutParams();
+        if (cardLp != null && cardLp.height > 0) {
+            return cardLp.height;
         }
         float density = act.getResources().getDisplayMetrics().density;
         return Math.round(206f * density);
@@ -454,7 +684,6 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         List<File> dirs = collectSearchDirs(ctx);
 
-        // 1. 优先直接读取图片文件（私有目录优先于公共目录）
         for (File dir : dirs) {
             if (dir == null) {
                 continue;
@@ -468,7 +697,6 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
 
-        // 2. 次选直接读取视频文件
         for (File dir : dirs) {
             if (dir == null) {
                 continue;
@@ -480,7 +708,6 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
 
-        // 3. 公共目录权限受限时降级走 MediaStore
         BannerSource msImg = queryMediaStore(ctx, false);
         if (msImg != null) {
             return msImg;

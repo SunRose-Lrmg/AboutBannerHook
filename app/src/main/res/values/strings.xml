@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">AboutBannerHook</string>
-    <string name="xposed_description">自定义 OriginOS 4「关于手机」顶部卡片，支持本地图片与无限循环静音 MP4 动态壁纸</string>
+    <string name="xposed_description">自定义 OriginOS 4「关于手机」顶部卡片，改用独立 TextureView 静音循环播放 MP4 或替换图片</string>
 </resources>

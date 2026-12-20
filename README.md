@@ -1,5 +1,5 @@
-# AboutBannerHook v1.1.0
+# AboutBannerHook v1.2.0
 
-1. 改用 `Instrumentation.callActivityOnResume` + 直接 Hook `OriginDeviceSettingsActivity.onResume` 双重触发，彻底修复 Android 14 / LSPosed 下 `Activity.onResume` 漏触发问题。
-2. 优先扫描 `com.android.settings` 私有目录（含 `user/0` 与 `user_de/0`），规避 `uid=1000` 读取 `/sdcard/Pictures/` 的权限限制。
-3. 视频模式内置强制无限循环（`setLooping(true)` + `OnCompletionListener` 兜底）、静音与居中铺满缩放，并拦截系统原版对 `VideoView` 源与监听器的覆写。
+1. 彻底弃用系统原生 `VideoView`（避开原版静态封面遮挡、SurfaceView 圆角裁切异常及重复 `stopPlayback()` 竞态），改在 `vv_origin_ocean_card_view` 顶层挂载独立 **`TextureView` + `MediaPlayer`** 渲染。
+2. 通过 `FileInputStream.getFD()` 直传文件描述符播放，自动居中裁切（`CENTER_CROP`）铺满圆角卡片、强制无限循环、强制静音，并绑定 Activity `onPause`/`onDestroy` 自动释放。
+3. 放宽页面匹配：只要 `com.android.settings` 中任意页面包含 `vv_origin_ocean_card_view` 即自动替换。
