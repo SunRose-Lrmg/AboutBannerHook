@@ -1,6 +1,7 @@
 package com.local.aboutbannerhook;
 
 import android.app.Activity;
+import android.app.Instrumentation;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.Context;
@@ -9,6 +10,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
 import android.media.ExifInterface;
+import android.media.MediaPlayer;
 import android.net.Uri;
 import android.provider.MediaStore;
 import android.view.View;
@@ -23,8 +25,12 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -50,7 +56,9 @@ public class MainHook implements IXposedHookLoadPackage {
     };
     private static final String VIDEO_NAME = "about_banner.mp4";
 
-    private static final String[] SEARCH_DIRS = new String[]{
+    private static final String[] STATIC_SEARCH_DIRS = new String[]{
+            "/data/user/0/com.android.settings/files",
+            "/data/user_de/0/com.android.settings/files",
             "/storage/emulated/0/Pictures",
             "/storage/emulated/0/Download"
     };
@@ -82,34 +90,60 @@ public class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
-        hookActivityResume();
+        hookActivityLifecycle(lpparam.classLoader);
         hookVideoView();
 
-        XposedBridge.log(TAG + ": v1.0.0 active in " + lpparam.processName);
+        XposedBridge.log(TAG + ": v1.1.0 active in " + lpparam.processName);
     }
 
-    private void hookActivityResume() {
+    private void hookActivityLifecycle(ClassLoader classLoader) {
+        // 1. Instrumentation.callActivityOnResume：所有 Activity 恢复的必经系统入口，不受子类覆写/内联影响
         try {
-            XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (!(param.thisObject instanceof Activity)) {
-                        return;
+            XposedHelpers.findAndHookMethod(
+                    Instrumentation.class,
+                    "callActivityOnResume",
+                    Activity.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (param.args != null && param.args.length > 0 && param.args[0] instanceof Activity) {
+                                handleActivityResumed((Activity) param.args[0], "Instrumentation");
+                            }
+                        }
                     }
-                    final Activity act = (Activity) param.thisObject;
-                    if (!TARGET_ACTIVITY.equals(act.getClass().getName())) {
-                        return;
-                    }
-                    scheduleApply(act);
-                }
-            });
+            );
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": hook Activity.onResume failed: " + t);
+            XposedBridge.log(TAG + ": hook Instrumentation.callActivityOnResume failed: " + t);
+        }
+
+        // 2. 直接 Hook 目标 Activity 类（若存在）作为双保险
+        try {
+            Class<?> targetCls = XposedHelpers.findClassIfExists(TARGET_ACTIVITY, classLoader);
+            if (targetCls != null) {
+                XposedBridge.hookAllMethods(targetCls, "onResume", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (param.thisObject instanceof Activity) {
+                            handleActivityResumed((Activity) param.thisObject, "TargetActivity");
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook OriginDeviceSettingsActivity.onResume failed: " + t);
         }
     }
 
+    private static void handleActivityResumed(Activity act, String source) {
+        if (act == null || !TARGET_ACTIVITY.equals(act.getClass().getName())) {
+            return;
+        }
+        logLine(act, "entered OriginDeviceSettingsActivity via " + source);
+        scheduleApply(act);
+    }
+
     private void hookVideoView() {
-        XC_MethodHook redirectVideoHook = new XC_MethodHook() {
+        XC_MethodHook blockExternalWhenCustomHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 if (Boolean.TRUE.equals(INTERNAL_VIDEO_CALL.get())) {
@@ -127,59 +161,26 @@ public class MainHook implements IXposedHookLoadPackage {
                     return;
                 }
                 if (!src.isVideo) {
-                    // 图片模式：阻止原版 OriginOS 4 视频加载并隐藏 VideoView
                     vv.setVisibility(View.GONE);
-                    param.setResult(null);
-                    return;
                 }
-                // 视频模式：将原版视频源重定向到自定义 about_banner.mp4
-                if (param.args != null && param.args.length > 0) {
-                    if (param.args[0] instanceof Uri) {
-                        Uri targetUri = src.directFile != null ? Uri.fromFile(src.directFile) : src.mediaUri;
-                        if (targetUri != null) {
-                            param.args[0] = targetUri;
-                        }
-                    } else if (param.args[0] instanceof String && src.directFile != null) {
-                        param.args[0] = src.directFile.getAbsolutePath();
-                    }
-                }
+                // 存在自定义图片或视频时，拦截系统原版对 VideoView 源和监听器的覆写
+                param.setResult(null);
             }
         };
 
-        try {
-            XposedBridge.hookAllMethods(VideoView.class, "setVideoURI", redirectVideoHook);
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + ": hook VideoView.setVideoURI failed: " + t);
-        }
-        try {
-            XposedBridge.hookAllMethods(VideoView.class, "setVideoPath", redirectVideoHook);
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + ": hook VideoView.setVideoPath failed: " + t);
-        }
-
-        try {
-            XposedBridge.hookAllMethods(VideoView.class, "start", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (Boolean.TRUE.equals(INTERNAL_VIDEO_CALL.get())) {
-                        return;
-                    }
-                    if (!(param.thisObject instanceof VideoView)) {
-                        return;
-                    }
-                    VideoView vv = (VideoView) param.thisObject;
-                    if (!isTargetOceanVideoView(vv)) {
-                        return;
-                    }
-                    BannerSource src = findBanner(vv.getContext());
-                    if (src != null && !src.isVideo) {
-                        vv.setVisibility(View.GONE);
-                        param.setResult(null);
-                    }
-                }
-            });
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + ": hook VideoView.start failed: " + t);
+        String[] methodsToGuard = new String[]{
+                "setVideoURI",
+                "setVideoPath",
+                "setOnPreparedListener",
+                "setOnCompletionListener",
+                "start"
+        };
+        for (String m : methodsToGuard) {
+            try {
+                XposedBridge.hookAllMethods(VideoView.class, m, blockExternalWhenCustomHook);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + ": hook VideoView." + m + " failed: " + t);
+            }
         }
     }
 
@@ -192,13 +193,7 @@ public class MainHook implements IXposedHookLoadPackage {
             return false;
         }
         int targetId = ctx.getResources().getIdentifier("vv_origin_ocean", "id", SETTINGS_PKG);
-        if (targetId == 0 || view.getId() != targetId) {
-            return false;
-        }
-        if (ctx instanceof Activity) {
-            return TARGET_ACTIVITY.equals(ctx.getClass().getName());
-        }
-        return true;
+        return targetId != 0 && view.getId() == targetId;
     }
 
     private static void scheduleApply(final Activity act) {
@@ -210,7 +205,9 @@ public class MainHook implements IXposedHookLoadPackage {
         decor.post(new Runnable() {
             @Override
             public void run() {
-                applyBanner(act);
+                if (!act.isFinishing() && !act.isDestroyed()) {
+                    applyBanner(act);
+                }
             }
         });
         decor.postDelayed(new Runnable() {
@@ -220,7 +217,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     applyBanner(act);
                 }
             }
-        }, 250L);
+        }, 300L);
     }
 
     private static void applyBanner(Activity act) {
@@ -243,7 +240,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
             BannerSource src = findBanner(act);
             if (src == null) {
-                logLine(act, "no custom banner found in Pictures/Download/MediaStore/files");
+                logLine(act, "no readable custom banner found (put file in /data/user/0/com.android.settings/files/ or /sdcard/Pictures/)");
                 return;
             }
 
@@ -265,7 +262,6 @@ public class MainHook implements IXposedHookLoadPackage {
             View logoImg,
             BannerSource src
     ) {
-        // 先锁定卡片高度，避免隐藏 VideoView 后 wrap_content 高度塌陷
         int targetHeight = resolveTargetHeight(act, cardView, videoView);
 
         if (videoView != null) {
@@ -323,9 +319,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private static void applyVideoBanner(
-            Activity act,
+            final Activity act,
             ViewGroup cardView,
-            VideoView videoView,
+            final VideoView videoView,
             View fallbackImg,
             View logoImg,
             BannerSource src
@@ -341,25 +337,65 @@ public class MainHook implements IXposedHookLoadPackage {
             logoImg.setVisibility(View.GONE);
         }
         if (videoView == null) {
+            logLine(act, "vv_origin_ocean VideoView is null");
             return;
         }
+
         String prevKey = APPLIED_KEY.get(act);
-        if (src.cacheKey.equals(prevKey)) {
+        if (src.cacheKey.equals(prevKey) && videoView.isPlaying()) {
             return;
         }
-        Uri targetUri = src.directFile != null ? Uri.fromFile(src.directFile) : src.mediaUri;
-        if (targetUri == null) {
-            return;
-        }
+
         cardView.setVisibility(View.VISIBLE);
+        cardView.setClipToOutline(true);
         videoView.setVisibility(View.VISIBLE);
+
         INTERNAL_VIDEO_CALL.set(Boolean.TRUE);
         try {
             videoView.stopPlayback();
-            videoView.setVideoURI(targetUri);
+            videoView.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override
+                public void onPrepared(MediaPlayer mp) {
+                    try {
+                        mp.setLooping(true);
+                        mp.setVolume(0f, 0f);
+                        mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING);
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        mp.start();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            videoView.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override
+                public void onCompletion(MediaPlayer mp) {
+                    try {
+                        mp.seekTo(0);
+                        mp.start();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            videoView.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override
+                public boolean onError(MediaPlayer mp, int what, int extra) {
+                    logLine(act, "VideoView playback error: what=" + what + ", extra=" + extra);
+                    return true;
+                }
+            });
+
+            if (src.directFile != null) {
+                videoView.setVideoPath(src.directFile.getAbsolutePath());
+            } else if (src.mediaUri != null) {
+                videoView.setVideoURI(src.mediaUri);
+            } else {
+                return;
+            }
             videoView.start();
             APPLIED_KEY.put(act, src.cacheKey);
-            logLine(act, "applied custom video: " + src.cacheKey);
+            logLine(act, "applied custom video (loop+mute): " + src.cacheKey);
         } finally {
             INTERNAL_VIDEO_CALL.set(Boolean.FALSE);
         }
@@ -382,22 +418,43 @@ public class MainHook implements IXposedHookLoadPackage {
         if (cardView.getHeight() > 0) {
             return cardView.getHeight();
         }
-        // 原版 640dpi 下卡片为 1248x824 (206dp)
         float density = act.getResources().getDisplayMetrics().density;
         return Math.round(206f * density);
+    }
+
+    private static List<File> collectSearchDirs(Context ctx) {
+        Set<String> seen = new LinkedHashSet<>();
+        List<File> dirs = new ArrayList<>();
+        try {
+            File appFiles = ctx.getFilesDir();
+            if (appFiles != null && seen.add(appFiles.getAbsolutePath())) {
+                dirs.add(appFiles);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Context deCtx = ctx.createDeviceProtectedStorageContext();
+            File deFiles = deCtx != null ? deCtx.getFilesDir() : null;
+            if (deFiles != null && seen.add(deFiles.getAbsolutePath())) {
+                dirs.add(deFiles);
+            }
+        } catch (Throwable ignored) {
+        }
+        for (String path : STATIC_SEARCH_DIRS) {
+            if (seen.add(path)) {
+                dirs.add(new File(path));
+            }
+        }
+        return dirs;
     }
 
     private static BannerSource findBanner(Context ctx) {
         if (ctx == null) {
             return null;
         }
-        File[] dirs = new File[]{
-                new File(SEARCH_DIRS[0]),
-                new File(SEARCH_DIRS[1]),
-                ctx.getFilesDir()
-        };
+        List<File> dirs = collectSearchDirs(ctx);
 
-        // 1. 优先直接读取图片文件
+        // 1. 优先直接读取图片文件（私有目录优先于公共目录）
         for (File dir : dirs) {
             if (dir == null) {
                 continue;
@@ -423,12 +480,11 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
 
-        // 3. 分区存储受限时自动降级走 MediaStore 查找图片
+        // 3. 公共目录权限受限时降级走 MediaStore
         BannerSource msImg = queryMediaStore(ctx, false);
         if (msImg != null) {
             return msImg;
         }
-        // 4. 降级走 MediaStore 查找视频
         return queryMediaStore(ctx, true);
     }
 
